@@ -27,7 +27,7 @@ The second advantage is flexibility: you can route only the apps and sites you c
 
 ## Installation
 
-Download from the [Releases](https://github.com/IgorEvgenievichChebotar/Splitray/releases) page:
+Download from the [Releases](https://github.com/igorch-dev/Splitray/releases) page:
 
 | System | File | Variant |
 |---|---|---|
@@ -39,6 +39,14 @@ Download from the [Releases](https://github.com/IgorEvgenievichChebotar/Splitray
 **Portable.** Unpack and run `Splitray.exe`. Settings live in `config\` next to the exe; nothing is installed.
 
 On first launch open **Servers**, paste the JSON from your Xray panel, or fill in the fields manually.
+
+## Family sync (optional)
+
+In **Servers → Family sync**, enter a dedicated fine-grained GitHub token with **Contents → Read-only** on the private CreateVpsVpnKotlinConfig repository. Never enter an administrator token. The key stays in Windows Credential Manager. Automatic sync is off until you opt in. **Disconnect sync** deletes the key and keeps the last server as a local profile. Settings exports include the VPN credentials, so keep them private.
+
+The first publication selects a managed AutoXrayClient server. Local servers and routing rules remain in place. The background reader follows ntfy.sh server-sent events on a random topic, also in the tray. The provider sees connection metadata and a sync hint. Only GitHub supplies the versioned profile. Connection recovery checks the latest revision. No profile data is accepted from notifications.
+
+A changed profile restarts a running Xray, with rollback on immediate startup failure. Identical and older revisions do not restart it. When disconnected, the new server is saved without starting the VPN. The managed profile supports the coordinator’s VLESS TCP TLS/REALITY format. **Refresh** forces an immediate check.
 
 ## Servers
 
@@ -123,7 +131,7 @@ Domain routing uses TLS SNI / HTTP Host / QUIC sniffing, so even a poisoned DNS 
 Rust (stable, MSVC) and Visual Studio Build Tools with the Windows SDK are required.
 
 ```bash
-git clone https://github.com/IgorEvgenievichChebotar/Splitray.git
+git clone https://github.com/igorch-dev/Splitray.git
 cd Splitray/gui
 cargo build --release
 ```

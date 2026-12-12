@@ -4,7 +4,7 @@
 
 #define MyAppName "Splitray"
 #define MyAppPublisher "Igor Evgenievich Chebotar"
-#define MyAppURL "https://github.com/IgorEvgenievichChebotar/Splitray"
+#define MyAppURL "https://github.com/igorch-dev/Splitray"
 #define MyAppExeName "Splitray.exe"
 
 [Setup]

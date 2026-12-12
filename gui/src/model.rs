@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Server {
+    #[serde(default)]
+    pub family_revision: u64,
     #[serde(default)]
     pub name: String,
     pub address: String,
@@ -23,6 +25,7 @@ pub struct Server {
 impl Default for Server {
     fn default() -> Self {
         Self {
+            family_revision: 0,
             name: "Server 1".into(),
             address: String::new(),
             port: 443,
@@ -488,6 +491,7 @@ pub fn import_xray_json(text: &str) -> Result<Server, String> {
         .to_string();
 
     let server = Server {
+        family_revision: 0,
         name: address.clone(),
         address,
         port: vnext

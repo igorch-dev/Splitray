@@ -26,8 +26,11 @@ jobs:
         with:
           workspaces: gui
 
+      - name: Test release
+        run: cargo test --release --locked --manifest-path gui/Cargo.toml
+
       - name: Build GUI
-        run: cargo build --release --manifest-path gui/Cargo.toml
+        run: cargo build --locked --release --manifest-path gui/Cargo.toml
 
       - name: Download Xray-core
         shell: pwsh
@@ -87,11 +90,20 @@ jobs:
           name: Splitray-setup
           path: dist/Splitray-*-setup.exe
 
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            Splitray-windows-x64.zip
-            dist/Splitray-*-setup.exe
-          generate_release_notes: true
+      - name: Publish new version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Select-String -Path "gui/Cargo.toml" -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid package version" }
+          $tag = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne $tag) { throw "Version mismatch" }
+          gh release view $tag --json url 2>$null
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+          $zip = "Splitray-windows-x64.zip"
+          $setup = "dist/Splitray-$version-setup.exe"
+          Get-FileHash -Algorithm SHA256 $zip, $setup | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($_.Path))"
+          } | Set-Content -Encoding ascii SHA256SUMS.txt
+          gh release create $tag $zip $setup SHA256SUMS.txt --target $env:GITHUB_SHA --title "Splitray $tag" --generate-notes

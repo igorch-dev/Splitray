@@ -33,6 +33,18 @@ pub fn current_lang() -> Lang {
 pub fn t(en: &'static str) -> &'static str {
     if current_lang() == Lang::En { return en; }
     match en {
+        "Family sync" => "Семейный VPN",
+        "Family sync failed" => "Ошибка синхронизации",
+        "Use a read-only fine-grained GitHub token" => "Нужен fine-grained токен GitHub только для чтения",
+        "Read-only token for CreateVpsVpnKotlinConfig. Signals via ntfy.sh. The family server will be selected." => "Токен только для чтения CreateVpsVpnKotlinConfig. Сигналы через ntfy.sh. Будет выбран семейный сервер.",
+        "Check GitHub read access" => "Проверьте доступ к GitHub",
+        "Enable sync" => "Подключить",
+        "Disconnect sync" => "Отключить синхронизацию",
+        "Checking GitHub" => "Проверка GitHub…",
+        "Up to date" => "Профиль актуален",
+        "Waiting for coordinator" => "Ожидание публикации",
+        "Invalid family profile" => "Неверный профиль",
+        "Stale family profile" => "Устаревшая версия",
         "Admin" => "Админ",
         "Address" => "Адрес",
         "Active server" => "Активный сервер",

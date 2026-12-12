@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const REPO: &str = "IgorEvgenievichChebotar/Splitray";
+const REPO: &str = "igorch-dev/Splitray";
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

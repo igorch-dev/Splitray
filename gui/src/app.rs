@@ -29,6 +29,10 @@ enum Tab {
 }
 
 pub struct App {
+    family: Option<crate::family::Sync>,
+    family_key: String,
+    family_status: &'static str,
+    family_rollback: Option<(Instant,State)>,
     root: PathBuf,
     config: PathBuf,
     exe: PathBuf,
@@ -102,6 +106,10 @@ impl App {
             && !std::env::args().any(|a| a == "--no-elevate");
 
         let mut app = Self {
+            family: crate::family::Sync::spawn(cc.egui_ctx.clone()),
+            family_status: "Checking GitHub",
+            family_key: String::new(),
+            family_rollback: None,
             root,
             config,
             exe,
@@ -230,6 +238,7 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.family_rollback = None;
         if let Some(mut p) = self.proc.take() {
             vpn::push_log(&self.log, format!("[gui] stopping xray, PID {}", p.pid));
             p.stop();
@@ -348,12 +357,18 @@ impl App {
     }
 
     fn poll_process(&mut self) {
+        if self.family_rollback.as_ref().is_some_and(|(since,_)|since.elapsed() > Duration::from_secs(8)) {
+            self.family_rollback = None;
+        }
         if let Some(p) = self.proc.as_mut() {
             if !p.alive() {
                 vpn::push_log(&self.log, "[gui] xray process exited");
                 self.proc = None;
                 self.started_at = None;
                 self.error = Some(t("xray exited. See the Log tab.").into());
+                if let Some((_,old))=self.family_rollback.take() {
+                    self.restore_family(old);
+                }
             }
         }
         self.sync_tray();
@@ -459,6 +474,7 @@ impl eframe::App for App {
 
         self.ensure_tray(ctx);
         self.poll_process();
+        self.poll_family();
         self.handle_close(ctx);
         self.poll_tray(ctx);
 
@@ -570,11 +586,86 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn family_panel(&mut self, ui: &mut egui::Ui) {
+        let revision = self.state.servers.iter().find(|s| s.family_revision > 0)
+            .map(|s| s.family_revision).unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            if self.family.is_some() {
+                ui.strong(t("Family sync"));
+                if revision != 0 {ui.label(format!("№{revision}"));}
+                ui.label(t(self.family_status));
+                if ui.button(t("Refresh")).clicked() {
+                    self.family = crate::family::Sync::spawn(ui.ctx().clone());
+                    self.family_status = "Checking GitHub";
+                }
+                if ui.button(t("Disconnect sync")).clicked() {
+                    if crate::family::forget().is_ok() {
+                        self.family = None;
+                        self.family_status = "";
+                    } else {self.error = Some(t("Family sync failed").into());}
+                }
+            }
+        });
+        if self.family.is_none() {
+            ui.collapsing(t("Family sync"), |ui| {
+                ui.label(t("Read-only token for CreateVpsVpnKotlinConfig. Signals via ntfy.sh. The family server will be selected."));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.family_key).password(true)
+                        .hint_text("github_pat_…").desired_width(310.0));
+                    if ui.button(t("Enable sync")).clicked() {
+                        let key = std::mem::take(&mut self.family_key);
+                        match crate::family::save_key(key.trim().to_owned()) {
+                            Ok(()) => {
+                                self.family = crate::family::Sync::spawn(ui.ctx().clone());
+                                self.family_status = "Checking GitHub";
+                            }
+                            Err(e) => self.error = Some(t(e).into()),
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    fn poll_family(&mut self) {
+        while let Some(event) = self.family.as_ref().and_then(|sync|sync.events.try_recv().ok()) {
+            let server = match event {
+                Err(e) => { self.family_status = e; continue; }
+                Ok(None) => { self.family_status = "Waiting for coordinator"; continue; }
+                Ok(Some(server)) => server,
+            };
+            let old = self.state.clone();
+            let changed = match crate::family::apply(&mut self.state, server) {
+                Ok(changed) => changed,
+                Err(e) => { self.family_status=e; continue; }
+            };
+            self.family_status="Up to date";
+            if changed && self.proc.is_some() {
+                self.stop();
+                self.start();
+                if self.proc.is_none() {
+                    self.restore_family(old);
+                } else {
+                    self.family_rollback = Some((Instant::now(),old));
+                }
+            } else if changed || old.servers!=self.state.servers {
+                self.persist();
+            }
+        }
+    }
+
+    fn restore_family(&mut self, previous: State) {
+        self.state = previous;
+        self.start();
+        self.family_status = "Family sync failed";
+    }
+
     fn server_tab(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.heading(t("Servers"));
+                self.family_panel(ui);
                 ui.add_space(6.0);
 
                 let labels: Vec<String> = self
@@ -605,7 +696,8 @@ impl App {
                     if ui.button("+").on_hover_text(t("Add server")).clicked() {
                         add = true;
                     }
-                    if ui.button("−").on_hover_text(t("Delete server")).clicked() {
+                    let managed = self.family.is_some() && self.state.servers[self.state.active].family_revision > 0;
+                    if ui.add_enabled(!managed,egui::Button::new("−")).on_hover_text(t("Delete server")).clicked() {
                         remove = true;
                     }
                 });
@@ -644,6 +736,11 @@ impl App {
                 ui.add_space(8.0);
                 let active = self.state.active;
                 let server = &mut self.state.servers[active];
+                if self.family.is_some() && server.family_revision > 0 {
+                    ui.strong(format!("{}:{}  ·  VLESS / {}",server.address,server.port,server.security.to_uppercase()));
+                    ui.label(format!("SNI  ·  {}",server.sni));
+                    return;
+                }
 
                 egui::Grid::new("server_grid")
                     .num_columns(2)
@@ -1453,7 +1550,7 @@ impl App {
                         "/c",
                         "start",
                         "",
-                        "https://github.com/IgorEvgenievichChebotar/Splitray/releases",
+                        "https://github.com/igorch-dev/Splitray/releases",
                     ])
                     .spawn();
             }
