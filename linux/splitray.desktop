@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Splitray
+GenericName=VPN client
+GenericName[ru]=Клиент VPN
+Comment=Route selected applications and sites through VLESS
+Comment[ru]=Маршрутизация приложений и сайтов через VLESS
+Exec=splitray
+Icon=splitray
+Terminal=false
+Categories=Network;Qt;

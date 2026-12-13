@@ -1,0 +1,29 @@
+pkgname=splitray-linux
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Splitray client for Linux with per-app and per-domain VLESS routing'
+arch=('any')
+url='https://github.com/igorch-dev/Splitray'
+license=('MIT')
+depends=('python' 'pyside6' 'polkit' 'sing-box>=1.12')
+source=(splitray model.py helper.py splitray.desktop test_linux.py)
+sha256sums=('d5651d8055a5808cde82fc70bfea13f096c1444bac1daad83ce65650d46a2b3b'
+            'fa397c0920c2550a374886c541b8e2de1ce65c2eeb49f61573f62b74d8a94424'
+            '22e8901ca7686aaeb24b065cd3200adef933bcce0cb9eb0438bceb7122a1459e'
+            '9cae8ad4ca104222f286878f54a64a37c37adb7b6ec08deebca94b0688dc9839'
+            '4a2d2b98af146e61986771cc8ecc33eb322f3310b9a29bbc2c3f7038c8511f75')
+
+check() {
+    QT_QPA_PLATFORM=offscreen python -m unittest -v test_linux
+}
+
+package() {
+    install -Dm755 splitray "$pkgdir/usr/lib/splitray/splitray"
+    install -Dm755 helper.py "$pkgdir/usr/lib/splitray/helper.py"
+    install -Dm644 model.py "$pkgdir/usr/lib/splitray/model.py"
+    install -d "$pkgdir/usr/bin"
+    ln -s ../lib/splitray/splitray "$pkgdir/usr/bin/splitray"
+    install -Dm644 splitray.desktop "$pkgdir/usr/share/applications/splitray.desktop"
+    install -Dm644 "$startdir/../assets/splitray.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/splitray.png"
+    install -Dm644 "$startdir/../LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

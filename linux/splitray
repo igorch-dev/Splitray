@@ -1,0 +1,354 @@
+#!/usr/bin/python3
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+
+from PySide6.QtCore import QProcess, QTimer
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QFormLayout, QGroupBox, QInputDialog, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
+    QPlainTextEdit, QPushButton, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget,
+)
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from model import compile_config, import_xray, outbound
+
+PROFILE = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "splitray/profile.json"
+HELPER = "/usr/lib/splitray/helper.py"
+
+
+def save(profile):
+    PROFILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=PROFILE.parent, delete=False) as f:
+        try:
+            f.write(json.dumps(profile, ensure_ascii=False, indent=2).encode())
+            f.flush()
+            os.replace(f.name, PROFILE)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+class ServerDialog(QDialog):
+    def __init__(self, parent, server):
+        super().__init__(parent)
+        self.setWindowTitle("Сервер VLESS")
+        self.setMinimumWidth(440)
+        form = QFormLayout(self)
+        self.fields = {}
+        for key, label, default in [
+            ("name", "Название", ""), ("address", "Адрес", ""), ("port", "Порт", "443"),
+            ("uuid", "UUID", ""), ("security", "Защита", ["reality", "tls"]),
+            ("network", "Транспорт", ["tcp", "ws", "grpc", "raw"]),
+            ("flow", "Flow", ["xtls-rprx-vision", ""]), ("sni", "SNI", ""),
+            ("fingerprint", "Fingerprint", "chrome"), ("public_key", "Public key", ""),
+            ("short_id", "Short ID", ""), ("ws_path", "Путь WS", "/"),
+            ("ws_host", "Host WS", ""), ("grpc_service", "Сервис gRPC", "")
+        ]:
+            if isinstance(default, list):
+                w = QComboBox()
+                w.addItems(default)
+                w.setCurrentText(server.get(key, default[0]))
+            else:
+                w = QLineEdit(str(server.get(key, default)))
+            self.fields[key] = w
+            form.addRow(label, w)
+        self.fields["uuid"].setEchoMode(QLineEdit.PasswordEchoOnEdit)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def accept(self):
+        self.server = {k: w.currentText() if isinstance(w, QComboBox) else w.text().strip()
+                       for k, w in self.fields.items()}
+        try:
+            self.server["port"] = int(self.server["port"])
+            outbound(self.server, "srv-0")
+        except ValueError as exc:
+            QMessageBox.warning(self, "Проверьте сервер", str(exc))
+            return
+        super().accept()
+
+
+class Window(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Splitray")
+        self.resize(820, 530)
+        self.servers = []
+        self.editors = {}
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.MergedChannels)
+        self.log = b""
+        self.proc.readyReadStandardOutput.connect(self.read_log)
+        self.proc.finished.connect(self.finished)
+        self.proc.errorOccurred.connect(self.error)
+        self.stopping = self.exiting = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 18)
+        bar = QHBoxLayout()
+        layout.addLayout(bar)
+        self.status = QLabel("Отключено")
+        self.toggle = QPushButton("Подключить")
+        self.toggle.setMinimumHeight(36)
+        self.toggle.clicked.connect(self.switch)
+        bar.addWidget(QLabel("<h2>Splitray</h2>"))
+        bar.addWidget(self.status, 1)
+        bar.addWidget(self.toggle)
+        self.panel = QWidget()
+        layout.addWidget(self.panel)
+        controls = QVBoxLayout(self.panel)
+        controls.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        controls.addLayout(row)
+        self.active = QComboBox()
+        self.target = QComboBox()
+        row.addWidget(self.active, 1)
+        for label, fn in [("Добавить", lambda: self.edit(False)), ("Правка", lambda: self.edit(True)),
+                          ("Удалить", self.remove), ("Импорт JSON", self.load_file)]:
+            button = QPushButton(label)
+            row.addWidget(button)
+            button.clicked.connect(fn)
+        self.split = QCheckBox("Раздельное туннелирование")
+        controls.addWidget(self.split)
+        self.rules = QWidget()
+        controls.addWidget(self.rules, 1)
+        self.split.toggled.connect(self.rules.setEnabled)
+        columns = QHBoxLayout(self.rules)
+        columns.setContentsMargins(0, 4, 0, 4)
+        for prefix, title in [("white", "Через активный сервер"), ("black", "Напрямую")]:
+            box = QGroupBox(title)
+            columns.addWidget(box)
+            group = QVBoxLayout(box)
+            for key, name, hint in [("apps", "Приложения", "firefox\n/usr/bin/curl"),
+                                    ("domains", "Сайты", "example.org\nfull:api.example.com")]:
+                line = QHBoxLayout()
+                group.addLayout(line)
+                line.addWidget(QLabel(name + " · по одному в строке"), 1)
+                if key == "apps":
+                    pick = QPushButton("Из процессов…")
+                    pick.clicked.connect(lambda _, k=prefix+"_apps": self.pick_process(k))
+                    line.addWidget(pick)
+                editor = QPlainTextEdit()
+                editor.setPlaceholderText(hint)
+                group.addWidget(editor)
+                self.editors[prefix + "_" + key] = editor
+        bottom = QHBoxLayout()
+        controls.addLayout(bottom)
+        bottom.addWidget(QLabel("Остальной трафик"))
+        bottom.addWidget(self.target, 1)
+        self.split.toggled.connect(self.target.setEnabled)
+        bottom.addWidget(QLabel("MTU"))
+        self.mtu = QSpinBox()
+        self.mtu.setRange(1280, 9000)
+        bottom.addWidget(self.mtu)
+        button = QPushButton("Сохранить")
+        button.clicked.connect(self.persist)
+        bottom.addWidget(button)
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        self.menu = QMenu(self)
+        self.menu.addAction("Открыть", self.reveal)
+        self.action = self.menu.addAction("Подключить", self.switch)
+        self.menu.addAction("Выход", self.quit)
+        self.tray.setContextMenu(self.menu)
+        self.tray.activated.connect(lambda reason: self.reveal() if reason == QSystemTrayIcon.Trigger else None)
+        if self.tray.isSystemTrayAvailable():
+            self.tray.show()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.check_tun)
+        self.apply(dict(servers=[], active=-1, settings=dict(split_enabled=True), lists={}))
+        if PROFILE.exists():
+            self.apply(json.loads(PROFILE.read_text()))
+
+    def pick_process(self, key):
+        names = set()
+        for exe in Path("/proc").glob("[0-9]*/exe"):
+            try:
+                names.add(exe.readlink().name)
+            except OSError:
+                continue
+        name, ok = QInputDialog.getItem(self, "Приложения", "Имя процесса",
+                                        sorted(names, key=str.casefold), 0, True)
+        editor = self.editors[key]
+        if ok and name.strip() and name.strip() not in editor.toPlainText().splitlines():
+            editor.appendPlainText(name.strip())
+
+    def reveal(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def apply(self, p):
+        self.servers = p["servers"]
+        self.split.setChecked(p["settings"]["split_enabled"])
+        self.mtu.setValue(p["settings"].get("mtu", 1500))
+        for key, editor in self.editors.items():
+            editor.setPlainText(p["lists"].get(key, ""))
+        self.refresh(p["active"], p["lists"].get("default_target", "direct"))
+
+    def refresh(self, active, target):
+        self.active.clear()
+        self.target.clear()
+        self.target.addItem("Напрямую", "direct")
+        self.target.addItem("Активный сервер", "")
+        for i, server in enumerate(self.servers):
+            label = server.get("name") or server["address"]
+            self.active.addItem(label)
+            self.target.addItem(label, f"srv-{i}")
+        self.active.setCurrentIndex(active)
+        self.target.setCurrentIndex(self.target.findData(target))
+
+    def edit(self, existing=False, initial=None):
+        i = self.active.currentIndex()
+        if existing and i < 0:
+            return
+        dialog = ServerDialog(self, self.servers[i] if existing else initial or {})
+        if dialog.exec():
+            if not existing:
+                i = len(self.servers)
+                self.servers.append(dialog.server)
+            else:
+                self.servers[i] = dialog.server
+            self.refresh(i, self.target.currentData())
+
+    def remove(self):
+        i = self.active.currentIndex()
+        if i < 0 or QMessageBox.question(self, "Splitray", "Удалить выбранный сервер?") != QMessageBox.Yes:
+            return
+        self.servers.pop(i)
+        target = self.target.currentIndex() - 2
+        value = self.target.currentData()
+        if target >= i:
+            value = "" if target == i else f"srv-{target-1}"
+        self.refresh(min(i, len(self.servers)-1), value)
+
+    def load_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Импорт Xray или профиля", "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text())
+            if "servers" in data:
+                compile_config(data)
+                if QMessageBox.question(self, "Импорт", "Заменить серверы и правила?") == QMessageBox.Yes:
+                    self.apply(data)
+            else:
+                server = import_xray(data)
+                outbound(server, "srv-0")
+                self.edit(initial=server)
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка импорта", str(exc))
+
+    def persist(self):
+        profile = dict(servers=self.servers, active=self.active.currentIndex(),
+                       settings=dict(split_enabled=self.split.isChecked(), mtu=self.mtu.value()),
+                       lists=dict(default_target=self.target.currentData(),
+                                  **{k: w.toPlainText() for k, w in self.editors.items()}))
+        try:
+            if self.servers:
+                compile_config(profile)
+            save(profile)
+            self.status.setText("Профиль сохранён")
+            return profile
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка профиля", str(exc))
+
+    def switch(self):
+        if self.proc.state() != QProcess.NotRunning:
+            self.stopping = True
+            self.timer.stop()
+            self.status.setText("Отключение…")
+            self.proc.closeWriteChannel()
+            return
+        if not self.servers:
+            self.edit()
+            return
+        profile = self.persist()
+        if not profile:
+            return
+        if Path("/sys/class/net/splitray0").exists():
+            QMessageBox.warning(self, "Splitray", "Интерфейс splitray0 уже занят")
+            return
+        try:
+            check = subprocess.run(["/usr/bin/sing-box", "check", "-c", "stdin"],
+                                   input=json.dumps(compile_config(profile)).encode(),
+                                   capture_output=True, timeout=5)
+            if check.returncode:
+                raise ValueError((check.stdout + check.stderr).decode(errors="replace")[-1200:])
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            QMessageBox.warning(self, "Проверка sing-box", str(exc))
+            return
+        self.panel.setEnabled(False)
+        self.status.setText("Запуск туннеля…")
+        self.toggle.setText("Отключить")
+        self.action.setText("Отключить")
+        self.proc.start("/usr/bin/pkexec", [HELPER])
+        self.proc.write(json.dumps(profile).encode() + b"\n")
+        self.timer.start(500)
+
+    def check_tun(self):
+        if Path("/sys/class/net/splitray0").exists():
+            self.status.setText("Туннель активен")
+        else:
+            self.status.setText("Ожидание TUN…")
+
+    def error(self, code):
+        if code == QProcess.FailedToStart:
+            self.finished(-1)
+
+    def read_log(self):
+        self.log = (self.log + bytes(self.proc.readAllStandardOutput()))[-4096:]
+
+    def finished(self, code):
+        self.timer.stop()
+        self.panel.setEnabled(True)
+        self.toggle.setText("Подключить")
+        self.action.setText("Подключить")
+        self.status.setText("Отключено")
+        self.read_log()
+        log = self.log.decode(errors="replace")
+        self.log = b""
+        if self.exiting:
+            QApplication.quit()
+        elif code and not self.stopping:
+            self.reveal()
+            QMessageBox.warning(self, "Запуск VPN", log[-1200:] or self.proc.errorString())
+        self.stopping = False
+
+    def quit(self):
+        self.exiting = True
+        if self.proc.state() != QProcess.NotRunning:
+            self.switch()
+        else:
+            QApplication.quit()
+
+    def closeEvent(self, event):
+        event.ignore()
+        if self.tray.isVisible() and self.tray.isSystemTrayAvailable():
+            self.hide()
+        else:
+            self.quit()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(QIcon.fromTheme("splitray", QIcon(str(ROOT.parent / "assets/splitray.png"))))
+    try:
+        window = Window()
+    except Exception as exc:
+        QMessageBox.critical(None, "Ошибка загрузки профиля", str(exc))
+        sys.exit(1)
+    window.show()
+    heartbeat = QTimer()
+    heartbeat.timeout.connect(lambda: None)
+    heartbeat.start(250)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: window.quit())
+    sys.exit(app.exec())

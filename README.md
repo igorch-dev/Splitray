@@ -1,5 +1,7 @@
 # Splitray
 
+For the experimental CachyOS / Arch Linux client, see [Linux setup and architecture](linux/README.md).
+
 A native Windows VPN client for Xray with per-app and per-site split tunneling. It lives in the system tray: close the window and it stays in the tray; exit from the tray and the VPN, TUN adapter and routes are gone.
 
 Core: [Xray-core](https://github.com/XTLS/Xray-core). Protocol: VLESS (Reality/TLS, XTLS Vision, WS, gRPC).
