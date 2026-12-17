@@ -86,6 +86,9 @@ jobs:
         run: |
           $setup = Get-ChildItem "dist\Splitray-*-setup.exe" | Select-Object -First 1
           ./installer/smoke.ps1 -SetupPath $setup.FullName
+          $env:SPLITRAY_TEST_SETUP = $setup.FullName
+          cargo test --release --locked --manifest-path gui/Cargo.toml update::tests::verified_installer_handoff_opens_a_visible_wizard -- --exact --ignored
+          if ($LASTEXITCODE -ne 0) { throw "Visible setup handoff failed" }
 
       - name: Test Windows tray startup
         shell: pwsh

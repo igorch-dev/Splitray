@@ -78,7 +78,8 @@ pub struct App {
     site_input: String,
     update_slot: Arc<Mutex<UpdateState>>,
     update_state: UpdateState,
-    auto_install_done: bool,
+    setup_process: Option<update::SetupProcess>,
+    update_open_error: Option<String>,
 }
 
 impl App {
@@ -162,7 +163,8 @@ impl App {
             site_input: String::new(),
             update_slot,
             update_state: UpdateState::Idle,
-            auto_install_done: false,
+            setup_process: None,
+            update_open_error: None,
         };
         // Create the tray before suppressing the window: a missing tray icon must
         // never leave the user with no way to reach Splitray.
@@ -433,14 +435,22 @@ impl App {
 
     fn start_update(&mut self, info: UpdateInfo) {
         let portable = self.root.join("portable.txt").is_file();
-        update::install(
-            info,
-            self.root.clone(),
-            self.exe.clone(),
-            portable,
-            self.update_slot.clone(),
-        );
-        self.update_state = UpdateState::Downloading;
+        if update::prepare(info, portable, self.update_slot.clone()) {
+            self.update_open_error = None;
+            self.update_state = UpdateState::Downloading;
+        }
+    }
+
+    fn open_update(&mut self, ready: &update::PreparedUpdate) {
+        self.setup_process = None;
+        match update::open_prepared(ready) {
+            Ok(process) => {
+                self.setup_process = process;
+                self.update_open_error = None;
+            }
+            Err(e) if e == "Installer launch cancelled" => self.update_open_error = Some(t("Installer launch cancelled").into()),
+            Err(e) => self.update_open_error = Some(t("Could not open update: {e}").replace("{e}", &e)),
+        }
     }
 
     fn export_settings(&mut self) {
@@ -513,14 +523,6 @@ impl eframe::App for App {
             .lock()
             .map(|state| state.clone())
             .unwrap_or(UpdateState::Idle);
-
-        if let UpdateState::Available(info) = self.update_state.clone() {
-            if self.state.settings.auto_install && self.proc.is_none() && !self.auto_install_done
-            {
-                self.auto_install_done = true;
-                self.start_update(info);
-            }
-        }
 
         self.poll_process();
         self.poll_family();
@@ -1640,18 +1642,6 @@ impl App {
                         update::check(self.update_slot.clone());
                     }
                 }
-                let mut auto_install = self.state.settings.auto_install;
-                if ui
-                    .checkbox(
-                        &mut auto_install,
-                        t("Install automatically when VPN is off"),
-                    )
-                    .changed()
-                {
-                    self.state.settings.auto_install = auto_install;
-                    self.persist();
-                }
-
                 ui.add_space(10.0);
                 ui.label(t("Settings folder:"));
                 ui.label(RichText::new(self.config.display().to_string()).monospace());
@@ -1717,41 +1707,56 @@ impl App {
             UpdateState::UpToDate => t("The latest version is installed.").to_string(),
             UpdateState::Available(info) => t("Version v{} is available.").replace("{}", &info.version),
             UpdateState::Downloading => t("Downloading update…").to_string(),
-            UpdateState::Error(e) => t("Check error: {e}").replace("{e}", &e.to_string()),
+            UpdateState::Ready(ready) => t("Update v{} downloaded and verified.").replace("{}", &ready.version),
+            UpdateState::Error(e) => t("Update error: {e}").replace("{e}", e),
         };
         ui.label(status);
 
-        let available = if let UpdateState::Available(info) = &self.update_state {
-            Some(info.clone())
-        } else {
-            None
-        };
-        let has_error = matches!(&self.update_state, UpdateState::Error(_));
-
-        ui.horizontal(|ui| {
-            if ui.button(t("Check for updates")).clicked() {
+        let busy = matches!(&self.update_state, UpdateState::Checking | UpdateState::Downloading);
+        let setup_running = self.setup_process.as_ref().is_some_and(update::SetupProcess::running);
+        if let Some(error) = &self.update_open_error {
+            ui.colored_label(Color32::LIGHT_RED, error);
+        }
+        let state = self.update_state.clone();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!busy && !setup_running, egui::Button::new(t("Check for updates"))).clicked() {
+                self.update_open_error = None;
+                self.setup_process = None;
                 update::check(self.update_slot.clone());
                 self.update_state = UpdateState::Checking;
             }
-            if let Some(info) = available {
-                if ui
-                    .button(t("Download and install v{}").replace("{}", &info.version))
-                    .clicked()
-                {
-                    self.start_update(info);
+            match state {
+                UpdateState::Available(info) => {
+                    if ui.button(t("Download v{}").replace("{}", &info.version)).clicked() {
+                        self.start_update(info);
+                    }
                 }
-            }
-            if has_error && ui.button(t("Open releases page")).clicked() {
-                let _ = std::process::Command::new("cmd")
-                    .args([
-                        "/c",
-                        "start",
-                        "",
-                        "https://github.com/igorch-dev/Splitray/releases",
-                    ])
-                    .spawn();
+                UpdateState::Ready(ready) => {
+                    let label = if ready.portable { "Show downloaded archive" } else { "Open installer" };
+                    if ui.add_enabled(!setup_running, egui::Button::new(t(label))).clicked() {
+                        self.open_update(&ready);
+                    }
+                    if self.setup_process.is_some() && ui.button(t("Close Splitray for installation")).clicked() {
+                        self.allow_close = true;
+                        self.stop();
+                        self.persist();
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                UpdateState::Error(_) => {
+                    if ui.button(t("Open releases page")).clicked()
+                        && let Err(e) = update::open_releases()
+                    { self.update_open_error = Some(e); }
+                }
+                _ => {}
             }
         });
+        if setup_running {
+            ui.label(t("The installer is open. Close Splitray using the button above, then continue in Setup."));
+        }
+        if self.setup_process.is_some() {
+            ui.label(t("Closing Splitray also stops its VPN."));
+        }
     }
 }
 

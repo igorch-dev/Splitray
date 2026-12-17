@@ -91,7 +91,6 @@ $state = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json
 $state.settings.autostart = $false
 $state.settings.vpn_on_start = $false
 $state.settings.auto_update = $false
-$state.settings.auto_install = $false
 
 function Wait-Until([Diagnostics.Process]$App, [scriptblock]$Condition, [int]$Seconds, [string]$Failure) {
     $timer = [Diagnostics.Stopwatch]::StartNew()

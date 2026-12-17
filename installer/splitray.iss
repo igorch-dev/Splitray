@@ -91,6 +91,15 @@ function OpenForWrite(Name: String; Access, Share: LongWord; Attr: Integer;
   external 'CreateFileW@kernel32.dll stdcall';
 function CloseFileHandle(Handle: LongWord): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function InitializeSetup: Boolean;
+begin
+  { A visible wizard is mandatory even for a fresh installation. Return
+    before setup can register anything or start an existing uninstaller. }
+  Result := not WizardSilent;
+  if not Result then
+    Log('Splitray: unattended installation refused');
+end;
+
 function IsFromApp: Boolean;
 begin
   Result := CompareText(ExpandConstant('{param:SPLITRAYFROMAPP|0}'), '1') = 0;
@@ -147,12 +156,6 @@ begin
     CloseFileHandle(Handle);
   end;
 
-  { Silent automation cannot opt into uninstall implicitly. }
-  if WizardSilent then
-  begin
-    Result := CustomMessage('ReplaceDeclined');
-    Exit;
-  end;
   if MsgBox(CustomMessage('ReplaceExisting'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
   begin
     Result := CustomMessage('ReplaceDeclined');
@@ -178,8 +181,10 @@ begin
     end;
   end;
 
-  Removed := Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART',
-    OldDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  { The user already approved removal. Show the uninstaller's progress,
+    without requesting the same confirmation a second time. }
+  Removed := Exec(Uninstaller, '/SILENT /SUPPRESSMSGBOXES /NORESTART',
+    OldDir, SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode);
   Removed := Removed and (ResultCode = 0) and not RegKeyExists(HKLM64, UninstallKey)
     and not FileExists(OldExe);
 

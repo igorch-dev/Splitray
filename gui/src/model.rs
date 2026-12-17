@@ -85,8 +85,6 @@ pub struct Settings {
     pub vpn_on_start: bool,
     #[serde(default = "default_true")]
     pub auto_update: bool,
-    #[serde(default)]
-    pub auto_install: bool,
     /// Legacy field, migration only.
     #[serde(default, rename = "final_outbound", skip_serializing)]
     pub legacy_final_outbound: String,
@@ -105,7 +103,6 @@ impl Default for Settings {
             start_minimized: false,
             vpn_on_start: false,
             auto_update: true,
-            auto_install: false,
             legacy_final_outbound: String::new(),
         }
     }
