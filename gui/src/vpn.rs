@@ -544,6 +544,54 @@ mod tests {
     }
 
     #[test]
+    fn startup_guard_keeps_real_win32_window_hidden_until_released() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowLongW, IsWindowVisible, SetWindowLongW,
+            SetWindowPos, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        // A genuine User32 window on this test thread; no Explorer, Winit, or OpenGL.
+        let window = TestWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Splitray isolated visibility fixture"),
+                WS_OVERLAPPEDWINDOW,
+                0, 0, 64, 64,
+                None, None, None, None,
+            )
+        }.expect("create isolated Win32 test window"));
+        let hwnd = window.0;
+        let show = || unsafe {
+            SetWindowPos(
+                hwnd, None, 0, 0, 0, 0,
+                SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            ).expect("try showing isolated Win32 test window");
+        };
+        assert!(unsafe {
+            SetWindowSubclass(hwnd, Some(startup_visibility_proc), STARTUP_VISIBILITY_SUBCLASS, 0)
+        }.as_bool());
+        show();
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+        // This is the second first-show path used by winit.
+        unsafe { SetWindowLongW(hwnd, GWL_STYLE, style | WS_VISIBLE.0 as i32) };
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert_eq!(unsafe { GetWindowLongW(hwnd, GWL_STYLE) }, style);
+        assert!(unsafe {
+            RemoveWindowSubclass(hwnd, Some(startup_visibility_proc), STARTUP_VISIBILITY_SUBCLASS)
+        }.as_bool());
+        show();
+        assert!(unsafe { IsWindowVisible(hwnd) }.as_bool());
+    }
+
+    #[test]
     fn task_xml_has_no_trigger() {
         let exe = Path::new(r"C:\Program Files\Splitray\Splitray.exe");
         let xml = task_xml(exe);

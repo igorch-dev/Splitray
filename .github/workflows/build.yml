@@ -32,10 +32,6 @@ jobs:
       - name: Build GUI
         run: cargo build --locked --release --manifest-path gui/Cargo.toml
 
-      - name: Test Windows tray startup
-        shell: pwsh
-        run: ./scripts/Test-StartupTray.ps1 -SplitrayExe gui/target/release/splitray.exe
-
       - name: Download Xray-core
         shell: pwsh
         env:
@@ -90,6 +86,10 @@ jobs:
         run: |
           $setup = Get-ChildItem "dist\Splitray-*-setup.exe" | Select-Object -First 1
           ./installer/smoke.ps1 -SetupPath $setup.FullName
+
+      - name: Test Windows tray startup
+        shell: pwsh
+        run: ./scripts/Test-StartupTray.ps1 -SplitrayExe gui/target/release/splitray.exe
 
       - name: Upload portable
         uses: actions/upload-artifact@v4

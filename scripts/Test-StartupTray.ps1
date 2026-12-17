@@ -107,10 +107,12 @@ foreach ($minimized in @($true, $false)) {
     $state.settings.start_minimized = $minimized
     $state | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $statePath -Encoding utf8NoBOM
     $app = $null
+    $stdoutPath = Join-Path $fixture "stdout-$minimized.txt"
+    $stderrPath = Join-Path $fixture "stderr-$minimized.txt"
     [SplitrayTraySmoke]::Begin()
     try {
         # No shell visibility flag: eframe/Win32 must decide whether to show the window.
-        $app = Start-Process -FilePath $exe -WorkingDirectory $fixture -ArgumentList '--no-elevate','--autostart' -PassThru
+        $app = Start-Process -FilePath $exe -WorkingDirectory $fixture -ArgumentList '--no-elevate','--autostart' -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -PassThru
         $id = [uint32]$app.Id
         Wait-Until $app {
             [void][SplitrayTraySmoke]::ShowObserved($id)
@@ -136,6 +138,14 @@ foreach ($minimized in @($true, $false)) {
             [SplitrayTraySmoke]::IsWindowVisible([SplitrayTraySmoke]::FindMainWindow($id))
         } 12 "Splitray did not show its window (start_minimized=$minimized)."
         Write-Host "Splitray start_minimized=$minimized passed."
+    } catch {
+        foreach ($logPath in @($stderrPath, $stdoutPath)) {
+            if (Test-Path -LiteralPath $logPath) {
+                Write-Host "Splitray $(Split-Path -Leaf $logPath):"
+                Get-Content -LiteralPath $logPath -Tail 30
+            }
+        }
+        throw
     } finally {
         [SplitrayTraySmoke]::End()
         if ($null -ne $app -and -not $app.HasExited) {
