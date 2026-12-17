@@ -145,6 +145,18 @@ foreach ($minimized in @($true, $false)) {
                 Get-Content -LiteralPath $logPath -Tail 30
             }
         }
+        # The hosted runner's software OpenGL can be below egui's minimum.
+        # The real Win32 tray-visibility test runs separately in cargo test.
+        # Other initialization errors, a visible startup, and failures to reopen still fail CI.
+        $stderr = if (Test-Path -LiteralPath $stderrPath) {
+            ([string](Get-Content -LiteralPath $stderrPath -Raw)).Trim()
+        } else { '' }
+        if ($null -ne $app -and $app.HasExited -and $app.ExitCode -eq 1 -and
+            -not [SplitrayTraySmoke]::ShowObserved($id) -and
+            $stderr -match '^Error: OpenGL\(PainterError\("egui_glow requires opengl 2\.0\+\.\s*"\)\)$') {
+            Write-Host '::notice::Full GUI smoke skipped: hosted runner lacks OpenGL 2.0+. Native Win32 tray test still required.'
+            return
+        }
         throw
     } finally {
         [SplitrayTraySmoke]::End()
