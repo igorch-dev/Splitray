@@ -158,6 +158,8 @@ impl Default for Lists {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct State {
     #[serde(default)]
+    pub family_control: crate::family_policy::Control,
+    #[serde(default)]
     pub servers: Vec<Server>,
     #[serde(default)]
     pub active: usize,
@@ -173,6 +175,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            family_control: Default::default(),
             servers: vec![Server::default()],
             active: 0,
             server: None,
@@ -430,6 +433,21 @@ pub fn routing_config(state: &State) -> Value {
         }));
     }
 
+    if let Some(routes) = &state.family_control.routing {
+        use crate::family_policy::Mode;
+        let proxy = format!("srv-{active}");
+        let (listed, rest) = match routes.mode {
+            Mode::All => (None, proxy),
+            Mode::Include => (Some(proxy), "direct".into()),
+            Mode::Exclude => (Some("direct".into()), proxy),
+        };
+        if let Some(target) = listed {
+            rules.push(json!({"type":"field","process":routes.apps,"outboundTag":target}));
+        }
+        rules.push(json!({"type":"field","network":"tcp,udp","outboundTag":rest}));
+        return json!({"domainStrategy":"AsIs","rules":rules});
+    }
+
     // Both lists are always applied: "should work through VPN" wins over
     // "should not work through VPN", and everything unmatched goes to the
     // target chosen in "Everything else".
@@ -604,6 +622,29 @@ mod tests {
             Some("direct")
         );
         assert_eq!(rules.last().unwrap()["outboundTag"].as_str(), Some("direct"));
+    }
+
+    #[test]
+    fn coordinator_routes_match_android_one_list_modes() {
+        use crate::family_policy::{LocalRouting, Mode};
+        for (mode, listed, remainder) in [
+            (Mode::All, None, "srv-0"),
+            (Mode::Include, Some("srv-0"), "direct"),
+            (Mode::Exclude, Some("direct"), "srv-0"),
+        ] {
+            let mut state = State::default();
+            let original = state.lists.white_domains.clone();
+            state.family_control.routing = Some(LocalRouting { mode, apps: if mode == Mode::All {
+                vec![]
+            } else { vec!["fixture.exe".into()] } });
+            let config = routing_config(&state);
+            let rules = config["rules"].as_array().unwrap();
+            assert_eq!(rules.last().unwrap()["outboundTag"], remainder);
+            assert_eq!(rules.iter().find(|r| r["process"] == json!(["fixture.exe"]))
+                .and_then(|r| r["outboundTag"].as_str()), listed);
+            assert!(!rules.iter().any(|r| r["domain"].as_array().is_some_and(|domains| domains.contains(&json!("domain:openai.com")))));
+            assert_eq!(state.lists.white_domains, original);
+        }
     }
 
     #[test]

@@ -1,9 +1,16 @@
 [package]
 name = "splitray"
-version = "0.0.9"
+version = "0.0.10"
 edition = "2024"
 
 [dependencies]
+aes-gcm = "0.10.3"
+base64 = "0.22.1"
+rand = "0.8.5"
+rsa = "0.9.8"
+sha1 = "0.10.6"
+sha2 = "0.10.9"
+zeroize = "1.8.1"
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 egui = "0.37"
 lnk = "0.6.4"

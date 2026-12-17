@@ -1,4 +1,6 @@
 //! Family profile reader. Push carries only an invalidation, never server data.
+use crate::family_policy::{self, Policy};
+use crate::family_reports::{self, CatalogRequest};
 use crate::model::{Server, State};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -43,6 +45,8 @@ fn valid_key(key: &str) -> bool {
 pub fn forget() -> Result<()> {
     unsafe { CredDeleteW(TARGET, CRED_TYPE_GENERIC, None) }.map_err(|_| FAILED)
 }
+
+pub fn configured() -> bool { key().is_some() }
 
 fn key() -> Option<String> {
     let mut entry = null_mut();
@@ -90,6 +94,11 @@ struct Response {
 }
 impl Response {
     fn open(host: PCWSTR, path: &str, headers: &str, timeout: i32) -> Result<Self> {
+        Self::request(host, path, headers, timeout, w!("GET"), None)
+    }
+
+    fn request(host: PCWSTR, path: &str, headers: &str, timeout: i32,
+        method: PCWSTR, body: Option<&[u8]>) -> Result<Self> {
         unsafe {
             let session = Handle::new(WinHttpOpen(
                 w!("Splitray"),
@@ -102,7 +111,7 @@ impl Response {
             let conn = Handle::new(WinHttpConnect(session.0, host, 443, 0))?;
             let req = Handle::new(WinHttpOpenRequest(
                 conn.0,
-                w!("GET"),
+                method,
                 &HSTRING::from(path),
                 None,
                 None,
@@ -116,7 +125,9 @@ impl Response {
             )
             .map_err(|_| FAILED)?;
             let h: Vec<_> = headers.encode_utf16().collect();
-            WinHttpSendRequest(req.0, Some(&h), None, 0, 0, 0).map_err(|_| FAILED)?;
+            let bytes = body.unwrap_or_default().len() as u32;
+            WinHttpSendRequest(req.0, Some(&h), body.map(|b| b.as_ptr().cast()), bytes, bytes, 0)
+                .map_err(|_| FAILED)?;
             WinHttpReceiveResponse(req.0, null_mut()).map_err(|_| FAILED)?;
             let mut status = 0u32;
             let mut size = 4;
@@ -130,7 +141,7 @@ impl Response {
             )
             .map_err(|_| FAILED)?;
             match status {
-                200 => Ok(Self {
+                200..=299 => Ok(Self {
                     request: req,
                     _connection: conn,
                     _session: session,
@@ -164,7 +175,7 @@ struct File {
     topic: String,
 }
 
-fn fetch() -> Result<File> {
+fn fetch() -> Result<(File, serde_json::Value)> {
     let token = key().ok_or(FAILED)?;
     let http = Response::open(
         w!("api.github.com"),
@@ -174,7 +185,7 @@ fn fetch() -> Result<File> {
         ),
         12000,
     )?;
-    let mut buf = [0; 16385];
+    let mut buf = vec![0; 512 * 1024 + 1];
     let mut used = 0;
     loop {
         let n = http.read(&mut buf[used..])?;
@@ -186,7 +197,8 @@ fn fetch() -> Result<File> {
             return Err(INVALID);
         }
     }
-    let file: File = serde_json::from_slice(&buf[..used]).map_err(|_| INVALID)?;
+    let raw: serde_json::Value = serde_json::from_slice(&buf[..used]).map_err(|_| INVALID)?;
+    let file: File = serde_json::from_value(raw.clone()).map_err(|_| INVALID)?;
     if file.schema != 1
         || file.topic.len() != 48
         || !file.topic.bytes().all(|x| x.is_ascii_hexdigit())
@@ -194,7 +206,7 @@ fn fetch() -> Result<File> {
     {
         return Err(INVALID);
     }
-    Ok(file)
+    Ok((file, raw))
 }
 
 // Parse only the normalized TCP link emitted by the coordinator.
@@ -314,9 +326,29 @@ pub fn apply(state: &mut State, next: Server) -> Result<bool> {
     }
 }
 
+pub struct Publication {
+    pub server: Option<Server>,
+    pub policy: Result<Option<Policy>>,
+    pub catalog: Result<Option<CatalogRequest>>,
+    pub report_key: Option<String>,
+}
+
+pub struct Upload {
+    pub topic: String,
+    pub method: UploadMethod,
+    pub payload: Vec<u8>,
+}
+pub enum UploadMethod {
+    Report,
+    Catalog { title: String, nonce: String },
+}
+
 pub struct Sync {
     stop: Arc<AtomicBool>,
-    pub events: mpsc::Receiver<Result<Option<Server>>>,
+    uploads: mpsc::SyncSender<Upload>,
+    pub events: mpsc::Receiver<Result<Publication>>,
+    pub catalog_acks: mpsc::Receiver<(String, bool)>,
+    pub report_acks: mpsc::Receiver<bool>,
 }
 impl Drop for Sync {
     fn drop(&mut self) {
@@ -324,25 +356,48 @@ impl Drop for Sync {
     }
 }
 impl Sync {
-    pub fn spawn(ctx: egui::Context) -> Option<Self> {
+    pub fn upload(&self, upload: Upload) -> bool {
+        self.uploads.try_send(upload).is_ok()
+    }
+    pub fn spawn(ctx: egui::Context, id: String) -> Option<Self> {
         key()?;
-        let (tx, events) = mpsc::channel();
+        if !family_policy::valid_id(&id) { return None; }
+        let (tx, events) = mpsc::sync_channel(4);
+        let (uploads, outgoing) = mpsc::sync_channel::<Upload>(4);
+        let (ack_tx, catalog_acks) = mpsc::channel();
+        let (report_tx, report_acks) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let send_stop = stop.clone();
+        let send_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            while let Ok(item) = outgoing.recv() {
+                if send_stop.load(Ordering::Relaxed) { break; }
+                let okay = upload(&item).is_ok();
+                match item.method {
+                    UploadMethod::Catalog { nonce, .. } => { let _ = ack_tx.send((nonce, okay)); }
+                    UploadMethod::Report => { let _ = report_tx.send(okay); }
+                }
+                send_ctx.request_repaint();
+            }
+        });
         let cancelled = stop.clone();
         std::thread::spawn(move || {
             let send = |item| {
-                if !cancelled.load(Ordering::Relaxed) && tx.send(item).is_ok() {
+                if !cancelled.load(Ordering::Relaxed) && tx.try_send(item).is_ok() {
                     ctx.request_repaint();
                 }
             };
             let refresh = || -> Result<String> {
-                let f = fetch()?;
-                let server = f
-                    .profile
-                    .as_deref()
-                    .map(|s| parse(s, f.revision))
-                    .transpose()?;
-                send(Ok(server));
+                let (f, raw) = fetch()?;
+                let server = f.profile.as_deref().map(|s| parse(s, f.revision)).transpose()?;
+                let report_key = raw.get("reportKey").and_then(serde_json::Value::as_str)
+                    .filter(|s| (350..=500).contains(&s.len()) && family_reports::report_topic(s).is_ok())
+                    .map(str::to_owned);
+                send(Ok(Publication {
+                    server, report_key,
+                    policy: family_policy::read(&raw, &id),
+                    catalog: CatalogRequest::read(&raw, &id, family_reports::now()),
+                }));
                 Ok(f.topic)
             };
             let listen = |topic: &str| -> Result<()> {
@@ -352,42 +407,35 @@ impl Sync {
                     "Accept: text/event-stream\r\n",
                     90000,
                 )?;
-                // Close the race between the initial GET and subscribing, also catch up after outages.
-                if refresh()? != topic {
-                    return Err(FAILED);
-                }
+                // Catch up after subscribe; notifications are hints, not policy.
+                if refresh()? != topic { return Err(FAILED); }
                 let mut buf = [0; 4096];
                 let mut line = Vec::new();
-                let mut last = None::<Instant>;
+                let mut last = Instant::now();
                 while !cancelled.load(Ordering::Relaxed) {
                     let count = stream.read(&mut buf)?;
-                    if count == 0 {
-                        return Err(FAILED);
-                    }
+                    if count == 0 { return Err(FAILED); }
+                    let mut hinted = false;
                     for &c in &buf[..count] {
                         if c != b'\n' {
-                            if line.len() >= 8192 {
-                                return Err(FAILED);
-                            }
+                            if line.len() >= 8192 { return Err(FAILED); }
                             line.push(c);
                             continue;
                         }
                         if let Some(data) = line.strip_prefix(b"data:")
                             && let Ok(event) = serde_json::from_slice::<serde_json::Value>(data)
-                            && event["event"] == "message"
-                            && event["message"] == "sync"
+                            && event["event"] == "message" && event["message"] == "sync"
                         {
-                            if let Some(ts) = last {
-                                std::thread::sleep(
-                                    Duration::from_secs(2).saturating_sub(ts.elapsed()),
-                                );
-                            }
-                            if refresh()? != topic {
-                                return Err(FAILED);
-                            }
-                            last = Some(Instant::now());
+                            hinted = true;
                         }
                         line.clear();
+                    }
+                    if hinted {
+                        std::thread::sleep(Duration::from_secs(2).saturating_sub(last.elapsed()));
+                    }
+                    if hinted || last.elapsed() >= Duration::from_secs(300) {
+                        if refresh()? != topic { return Err(FAILED); }
+                        last = Instant::now();
                     }
                 }
                 Ok(())
@@ -398,20 +446,33 @@ impl Sync {
                 if let Err(e) = refresh().and_then(|topic| listen(&topic)) {
                     send(Err(e));
                 }
-                if start.elapsed() > Duration::from_secs(120) {
-                    delay = 5;
-                }
+                if start.elapsed() > Duration::from_secs(120) { delay = 5; }
                 for _ in 0..delay {
-                    if cancelled.load(Ordering::Relaxed) {
-                        return;
-                    }
+                    if cancelled.load(Ordering::Relaxed) { return; }
                     std::thread::sleep(Duration::from_secs(1));
                 }
-                delay = (delay * 2).min(900);
+                delay = (delay * 2).min(120);
             }
         });
-        Some(Self { stop, events })
+        Some(Self { stop, uploads, events, catalog_acks, report_acks })
     }
+}
+
+fn upload(item: &Upload) -> Result<()> {
+    let lowercase_hex = |s: &str, len| s.len() == len && s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !lowercase_hex(&item.topic, 48) || item.payload.is_empty() || item.payload.len() > 1024 * 1024 {
+        return Err(INVALID);
+    }
+    let (method, headers) = match &item.method {
+        UploadMethod::Report => (w!("POST"), "Firebase: no\r\nContent-Type: text/plain\r\n".to_owned()),
+        UploadMethod::Catalog { title, .. } if lowercase_hex(title, 32) => (
+            w!("PUT"), format!("Filename: family-apps.bin\r\nFirebase: no\r\nTitle: {title}\r\n"),
+        ),
+        _ => return Err(INVALID),
+    };
+    Response::request(w!("ntfy.sh"), &format!("/{}", item.topic), &headers, 15000,
+        method, Some(&item.payload)).map(|_| ())
 }
 
 #[cfg(test)]

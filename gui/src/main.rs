@@ -3,6 +3,8 @@
 
 mod app;
 mod family;
+mod family_policy;
+mod family_reports;
 mod apps;
 mod i18n;
 mod icons;

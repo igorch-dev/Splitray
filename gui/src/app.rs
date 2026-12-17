@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 use egui::{Color32, RichText, Vec2};
 
 use crate::apps::{self, AppEntry};
+use crate::family::{self, Upload, UploadMethod};
+use crate::family_policy::{self, Mode, Policy};
+use crate::family_reports::{self, CatalogRequest, Report};
 use crate::i18n::{self, t, Lang};
 use crate::model::{self, State};
 use crate::tray::{Tray, TrayAction};
@@ -28,11 +31,25 @@ enum Tab {
     About,
 }
 
+struct FamilyTrial {
+    started: Instant,
+    old: State,
+    was_running: bool,
+    revision: Option<u64>,
+}
+
 pub struct App {
     family: Option<crate::family::Sync>,
     family_key: String,
     family_status: &'static str,
-    family_rollback: Option<(Instant,State)>,
+    family_rollback: Option<FamilyTrial>,
+    family_policy: Option<Policy>,
+    family_next_server: Option<model::Server>,
+    family_report_key: Option<String>,
+    family_last_report: Option<(Instant, bool, u64, u64, Mode, usize)>,
+    family_catalog: Option<CatalogRequest>,
+    family_catalog_attempt: Option<(String, Instant, bool)>,
+    family_report_retry: Option<Instant>,
     root: PathBuf,
     config: PathBuf,
     exe: PathBuf,
@@ -48,7 +65,6 @@ pub struct App {
     toast_at: Option<Instant>,
     error: Option<String>,
     tray: Option<Tray>,
-    tray_tried: bool,
     allow_close: bool,
     apps: Vec<AppEntry>,
     apps_slot: Arc<Mutex<Option<Vec<AppEntry>>>>,
@@ -70,11 +86,12 @@ impl App {
         setup_fonts(&cc.egui_ctx);
         let root = find_root();
         let config = model::config_dir(&root);
-        let state = load_state(&config);
+        let mut state = load_state(&config);
         i18n::set_lang(Lang::from_code(&state.settings.language));
         let exe = std::env::current_exe().unwrap_or_else(|_| root.join("Splitray.exe"));
 
-        if vpn::admin() {
+        let no_elevate = std::env::args().any(|a| a == "--no-elevate");
+        if vpn::admin() && !no_elevate {
             vpn::set_autostart(state.settings.autostart, &exe);
         }
 
@@ -102,14 +119,21 @@ impl App {
             update::check(update_slot.clone());
         }
 
-        let auto_start = state.settings.vpn_on_start
-            && !std::env::args().any(|a| a == "--no-elevate");
+        let auto_start = state.settings.vpn_on_start && !no_elevate;
 
+        let family = Self::family_sync(&config, &mut state, cc.egui_ctx.clone());
         let mut app = Self {
-            family: crate::family::Sync::spawn(cc.egui_ctx.clone()),
+            family,
             family_status: "Checking GitHub",
             family_key: String::new(),
             family_rollback: None,
+            family_policy: None,
+            family_next_server: None,
+            family_report_key: None,
+            family_last_report: None,
+            family_catalog: None,
+            family_catalog_attempt: None,
+            family_report_retry: None,
             root,
             config,
             exe,
@@ -125,7 +149,6 @@ impl App {
             toast_at: None,
             error: None,
             tray: None,
-            tray_tried: false,
             allow_close: true,
             apps: Vec::new(),
             apps_slot,
@@ -141,6 +164,12 @@ impl App {
             update_state: UpdateState::Idle,
             auto_install_done: false,
         };
+        // Create the tray before suppressing the window: a missing tray icon must
+        // never leave the user with no way to reach Splitray.
+        app.ensure_tray();
+        if app.state.settings.start_minimized && app.tray.is_some() {
+            vpn::hold_startup_window_hidden();
+        }
         if auto_start {
             app.start();
         }
@@ -164,21 +193,29 @@ impl App {
     }
 
     fn persist(&mut self) {
-        self.state.normalize();
-        let path = self.config.join("gui.json");
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        if self.family_rollback.is_some() {
+            return;
         }
-        match serde_json::to_string_pretty(&self.state) {
-            Ok(s) => match std::fs::write(&path, s) {
-                Ok(_) => self.notify(t("Saved")),
-                Err(e) => self.error = Some(t("Could not write gui.json: {e}").replace("{e}", &e.to_string())),
-            },
-            Err(e) => self.error = Some(format!("JSON: {e}")),
+        self.state.normalize();
+        match save_state(&self.config, &self.state) {
+            Ok(()) => self.notify(t("Saved")),
+            Err(e) => self.error = Some(t("Could not write gui.json: {e}").replace("{e}", &e.to_string())),
         }
     }
 
-    fn start(&mut self) {
+    fn family_sync(config: &Path, state: &mut State, ctx: egui::Context) -> Option<family::Sync> {
+        if !family::configured() { return None; }
+        if !family_policy::valid_id(&state.family_control.id) {
+            state.family_control = Default::default();
+            state.family_control.id = family_reports::new_device_id().ok()?;
+            if save_state(config, state).is_err() { return None; }
+        }
+        family::Sync::spawn(ctx, state.family_control.id.clone())
+    }
+
+    fn start(&mut self) { self.start_inner(true); }
+
+    fn start_inner(&mut self, persist: bool) {
         if self.proc.is_some() {
             return;
         }
@@ -199,7 +236,7 @@ impl App {
             return;
         }
 
-        self.persist();
+        if persist { self.persist(); }
 
         let api_port = vpn::free_port();
         let cfg = model::build_config(&self.state, api_port);
@@ -238,7 +275,9 @@ impl App {
     }
 
     fn stop(&mut self) {
-        self.family_rollback = None;
+        if let Some(trial) = self.family_rollback.take() {
+            self.state = trial.old;
+        }
         if let Some(mut p) = self.proc.take() {
             vpn::push_log(&self.log, format!("[gui] stopping xray, PID {}", p.pid));
             p.stop();
@@ -250,6 +289,10 @@ impl App {
     }
 
     fn apply_routing(&mut self) {
+        if self.family_rollback.is_some() { return; }
+        if self.state.family_control.routing.take().is_some() {
+            self.persist();
+        }
         let Some(port) = self.api_port else {
             return;
         };
@@ -278,11 +321,7 @@ impl App {
         }
     }
 
-    fn ensure_tray(&mut self, _ctx: &egui::Context) {
-        if self.tray_tried {
-            return;
-        }
-        self.tray_tried = true;
+    fn ensure_tray(&mut self) {
         self.tray = Tray::new(self.proc.is_some(), self.state.settings.autostart);
         self.allow_close = self.tray.is_none();
 
@@ -357,18 +396,29 @@ impl App {
     }
 
     fn poll_process(&mut self) {
-        if self.family_rollback.as_ref().is_some_and(|(since,_)|since.elapsed() > Duration::from_secs(8)) {
-            self.family_rollback = None;
-        }
         if let Some(p) = self.proc.as_mut() {
             if !p.alive() {
                 vpn::push_log(&self.log, "[gui] xray process exited");
                 self.proc = None;
+                self.api_port = None;
                 self.started_at = None;
                 self.error = Some(t("xray exited. See the Log tab.").into());
-                if let Some((_,old))=self.family_rollback.take() {
-                    self.restore_family(old);
+                if let Some(trial) = self.family_rollback.take() {
+                    self.restore_family(trial.old, trial.was_running);
                 }
+            }
+        }
+        if self.family_rollback.as_ref().is_some_and(|trial| trial.started.elapsed() >= Duration::from_secs(8))
+            && let Some(trial) = self.family_rollback.take()
+        {
+            if let Some(rev) = trial.revision {
+                self.state.family_control.applied = rev;
+            }
+            if save_state(&self.config, &self.state).is_err() {
+                self.restore_family(trial.old, trial.was_running);
+            } else {
+                self.family_status = "Up to date";
+                self.family_last_report = None;
             }
         }
         self.sync_tray();
@@ -382,7 +432,7 @@ impl App {
     }
 
     fn start_update(&mut self, info: UpdateInfo) {
-        let portable = model::config_dir(&self.root) == self.root.join("config");
+        let portable = self.root.join("portable.txt").is_file();
         update::install(
             info,
             self.root.clone(),
@@ -442,7 +492,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.startup_shown {
             self.startup_shown = true;
-            if !self.state.settings.start_minimized {
+            if !self.state.settings.start_minimized || self.tray.is_none() {
                 vpn::force_show_window();
             }
         }
@@ -472,7 +522,6 @@ impl eframe::App for App {
             }
         }
 
-        self.ensure_tray(ctx);
         self.poll_process();
         self.poll_family();
         self.handle_close(ctx);
@@ -594,13 +643,30 @@ impl App {
                 ui.strong(t("Family sync"));
                 if revision != 0 {ui.label(format!("№{revision}"));}
                 ui.label(t(self.family_status));
+                ui.label(format!("{}: {}", t("Installation ID"), self.state.family_control.id));
+                if let Some(routes) = &self.state.family_control.routing {
+                    let mode = match routes.mode {
+                        Mode::All => "All applications",
+                        Mode::Include => "Through VPN",
+                        Mode::Exclude => "Bypass VPN",
+                    };
+                    ui.label(format!("{}: {} ({})", t("Coordinator routing"), t(mode), routes.apps.len()));
+                }
                 if ui.button(t("Refresh")).clicked() {
-                    self.family = crate::family::Sync::spawn(ui.ctx().clone());
+                    self.family = Self::family_sync(&self.config, &mut self.state, ui.ctx().clone());
+                    self.family_report_key = None;
+                    self.family_policy = None;
+                    self.family_catalog = None;
+                    self.family_next_server = None;
                     self.family_status = "Checking GitHub";
                 }
                 if ui.button(t("Disconnect sync")).clicked() {
                     if crate::family::forget().is_ok() {
                         self.family = None;
+                        self.family_policy = None;
+                        self.family_next_server = None;
+                        self.family_catalog = None;
+                        self.family_report_key = None;
                         self.family_status = "";
                     } else {self.error = Some(t("Family sync failed").into());}
                 }
@@ -616,7 +682,7 @@ impl App {
                         let key = std::mem::take(&mut self.family_key);
                         match crate::family::save_key(key.trim().to_owned()) {
                             Ok(()) => {
-                                self.family = crate::family::Sync::spawn(ui.ctx().clone());
+                                self.family = Self::family_sync(&self.config, &mut self.state, ui.ctx().clone());
                                 self.family_status = "Checking GitHub";
                             }
                             Err(e) => self.error = Some(t(e).into()),
@@ -628,36 +694,167 @@ impl App {
     }
 
     fn poll_family(&mut self) {
-        while let Some(event) = self.family.as_ref().and_then(|sync|sync.events.try_recv().ok()) {
-            let server = match event {
-                Err(e) => { self.family_status = e; continue; }
-                Ok(None) => { self.family_status = "Waiting for coordinator"; continue; }
-                Ok(Some(server)) => server,
+        let mut publication = None;
+        while let Some(event) = self.family.as_ref().and_then(|sync| sync.events.try_recv().ok()) {
+            match event {
+                Err(e) if publication.is_none() => self.family_status = e,
+                Ok(next) => publication = Some(next),
+                _ => {}
+            }
+        }
+        if let Some(next) = publication {
+            let Some(server) = next.server else {
+                self.family_status = "Waiting for coordinator";
+                return;
             };
-            let old = self.state.clone();
-            let changed = match crate::family::apply(&mut self.state, server) {
-                Ok(changed) => changed,
-                Err(e) => { self.family_status=e; continue; }
-            };
-            self.family_status="Up to date";
-            if changed && self.proc.is_some() {
-                self.stop();
-                self.start();
-                if self.proc.is_none() {
-                    self.restore_family(old);
-                } else {
-                    self.family_rollback = Some((Instant::now(),old));
+            // Do not lose a newer publication received while checking Xray startup.
+            self.family_next_server = Some(server);
+            if self.family_report_key != next.report_key {
+                self.family_last_report = None;
+                self.family_catalog_attempt = None;
+            }
+            self.family_report_key = next.report_key;
+            let catalog = next.catalog.ok().flatten();
+            if catalog.as_ref().is_some_and(|request| self.family_catalog.as_ref().is_none_or(|old| old.nonce != request.nonce))
+                && self.apps_scanned
+            {
+                self.apps_scanned = false;
+                apps::spawn_scan(self.apps_slot.clone());
+            }
+            self.family_catalog = catalog;
+            match next.policy {
+                Ok(p) => self.family_policy = p,
+                Err(e) => { self.family_policy = None; self.family_status = e; }
+            }
+        }
+        if self.family.is_none() || self.family_rollback.is_some() { return; }
+        if let Some(server) = self.family_next_server.take() {
+            self.apply_family_publication(server);
+        } else if self.apps_scanned && self.family_policy.is_some() {
+            // A targeted routing change may have arrived before the app scan.
+            if let Some(server) = self.state.servers.iter().find(|s| s.family_revision > 0).cloned() {
+                self.apply_family_publication(server);
+            }
+        }
+        if self.family_rollback.is_none() { self.send_family_reports(); }
+    }
+
+    fn apply_family_publication(&mut self, server: model::Server) {
+        let old = self.state.clone();
+        let was_running = self.proc.is_some();
+        let old_active = old.active_server().cloned();
+        if let Err(e) = family::apply(&mut self.state, server) {
+            self.family_status = e;
+            self.family_policy = None;
+            return;
+        }
+        // Opt-in via Credential Manager and an actual coordinator report key are both required.
+        let mut revision = None;
+        let mut desired = was_running;
+        if self.family_report_key.is_some()
+            && let Some(policy) = self.family_policy.take()
+            && policy.rev > old.family_control.applied
+        {
+            if policy.routing.as_ref().is_some_and(|r| r.mode != Mode::All) && !self.apps_scanned {
+                self.family_policy = Some(policy);
+            } else {
+                let routes = policy.routing.as_ref().map(|r| family_policy::resolve(r, &old.family_control.id, &self.apps)).transpose();
+                match routes {
+                    Err(e) => self.family_status = e,
+                    Ok(_) if policy.enabled == Some(true) && !vpn::admin() => {
+                        self.family_status = "Administrator required";
+                    }
+                    Ok(routes) => {
+                        if let Some(routes) = routes { self.state.family_control.routing = Some(routes); }
+                        desired = policy.enabled.unwrap_or(was_running);
+                        if policy.enabled == Some(true)
+                            && let Some(index) = self.state.servers.iter().position(|v| v.family_revision > 0)
+                        {
+                            self.state.active = index;
+                        }
+                        revision = Some(policy.rev);
+                    }
                 }
-            } else if changed || old.servers!=self.state.servers {
-                self.persist();
+            }
+        }
+        let same_server = old_active.as_ref().zip(self.state.active_server()).is_some_and(|(previous, next)| {
+            let mut previous = previous.clone();
+            previous.family_revision = next.family_revision;
+            previous == *next
+        });
+        let changed = !same_server || self.state.family_control.routing != old.family_control.routing;
+        if desired && (!was_running || changed) {
+            self.stop();
+            self.start_inner(false);
+            if self.proc.is_none() {
+                self.restore_family(old, was_running);
+            } else {
+                self.family_status = "Checking VPN start";
+                self.family_rollback = Some(FamilyTrial { started: Instant::now(), old, was_running, revision });
+            }
+        } else {
+            if !desired && was_running { self.stop(); }
+            if let Some(rev) = revision { self.state.family_control.applied = rev; }
+            if (revision.is_some() || self.state.servers != old.servers)
+                && save_state(&self.config, &self.state).is_err()
+            {
+                self.restore_family(old, was_running);
+            } else if revision.is_some() || self.state.servers != old.servers {
+                self.family_status = "Up to date";
             }
         }
     }
 
-    fn restore_family(&mut self, previous: State) {
+    fn restore_family(&mut self, previous: State, was_running: bool) {
+        if self.proc.is_some() { self.stop(); }
         self.state = previous;
-        self.start();
+        if was_running { self.start_inner(false); }
         self.family_status = "Family sync failed";
+    }
+
+    fn send_family_reports(&mut self) {
+        let (Some(sync), Some(key)) = (&self.family, &self.family_report_key) else { return };
+        let Ok(topic) = family_reports::report_topic(key) else { return };
+        let id = &self.state.family_control.id;
+        let (mode, apps) = family_policy::snapshot(&self.state, &self.apps);
+        let on = self.proc.is_some();
+        let revision = self.state.servers.iter().find(|s| s.family_revision > 0).map_or(0, |s| s.family_revision);
+        let applied = self.state.family_control.applied;
+        let current = (on, revision, applied, mode, apps.len());
+        while let Ok(okay) = sync.report_acks.try_recv() {
+            if okay { self.family_report_retry = None; }
+            else { self.family_report_retry = Some(Instant::now()); self.family_last_report = None; }
+        }
+        let report_due = self.family_last_report.is_none_or(|(time, a, b, c, d, e)| {
+            time.elapsed() >= Duration::from_secs(1500)
+                || ((a,b,c,d,e) != current && time.elapsed() >= Duration::from_secs(2))
+        });
+        if report_due && self.family_report_retry.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+            let mode_label = match mode { Mode::All => "Все приложения", Mode::Include => "Через VPN", Mode::Exclude => "В обход" };
+            let report = Report { id, on, revision, applied, mode: mode_label, app_count: apps.len(),
+                session_seconds: self.started_at.map_or(0, |start| start.elapsed().as_secs()) };
+            if let Ok(payload) = family_reports::encode_report(key, &report)
+                && sync.upload(Upload { topic: topic.clone(), method: UploadMethod::Report, payload: payload.into_bytes() })
+            {
+                self.family_last_report = Some((Instant::now(), on, revision, applied, mode, apps.len()));
+            }
+        }
+        while let Ok((nonce, okay)) = sync.catalog_acks.try_recv() {
+            if let Some(attempt) = &mut self.family_catalog_attempt
+                && attempt.0 == nonce { attempt.2 = okay; }
+        }
+        if let Some(req) = &self.family_catalog
+            && self.apps_scanned
+            && self.family_catalog_attempt.as_ref().is_none_or(|(nonce, at, ok)| {
+                *nonce != req.nonce || (!*ok && at.elapsed() >= Duration::from_secs(60))
+            })
+            && let Ok(payload) = family_reports::encode_catalog(key, id, req, family_reports::now(), mode.wire(), &apps, &self.apps)
+            && sync.upload(Upload { topic, method: UploadMethod::Catalog {
+                title: family_reports::catalog_title(&req.nonce), nonce: req.nonce.clone(),
+            }, payload })
+        {
+            self.family_catalog_attempt = Some((req.nonce.clone(), Instant::now(), false));
+        }
     }
 
     fn server_tab(&mut self, ui: &mut egui::Ui) {
@@ -944,14 +1141,14 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::CollapsingHeader::new(t("What should work through VPN"))
+                egui::CollapsingHeader::new(t("Through VPN"))
                     .default_open(true)
                     .show(ui, |ui| {
                         self.list_section(ui, AppList::White);
                     });
                 ui.add_space(4.0);
 
-                egui::CollapsingHeader::new(t("What should not work through VPN")).show(ui, |ui| {
+                egui::CollapsingHeader::new(t("Bypass VPN")).show(ui, |ui| {
                     self.list_section(ui, AppList::Black);
                 });
                 ui.add_space(4.0);
@@ -1773,6 +1970,23 @@ fn setup_fonts(ctx: &egui::Context) {
     }
 
     ctx.set_fonts(fonts);
+}
+
+fn save_state(config: &Path, state: &State) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(config)?;
+    let temp = config.join(format!("gui-{}-{}.tmp", std::process::id(), std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        serde_json::to_writer_pretty(&mut file, state)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, config.join("gui.json"))
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result
 }
 
 fn load_state(config: &Path) -> State {

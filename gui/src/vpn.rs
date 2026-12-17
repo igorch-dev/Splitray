@@ -11,19 +11,23 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+    CreateEventW, GetCurrentThreadId, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
     INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
 };
-use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, IsUserAnAdmin, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_SHOWNORMAL,
+    FindWindowExW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, GWL_STYLE,
+    SET_WINDOW_POS_FLAGS, STYLESTRUCT, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNORMAL,
+    WINDOWPOS, WM_NCDESTROY, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_VISIBLE,
 };
 
 use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
@@ -101,11 +105,70 @@ pub fn signal_show() {
     }
 }
 
-/// Bring the main window to the front. Scheduled tasks can start GUI
-/// processes hidden, so this bypasses the viewport visibility state.
+const STARTUP_VISIBILITY_SUBCLASS: usize = 1;
+
+fn own_gui_window() -> Option<HWND> {
+    let mut previous = None;
+    loop {
+        // Only the main window on this GUI thread, never another program's
+        // window (or an elevated instance in another Windows session).
+        let hwnd = unsafe { FindWindowExW(None, previous, PCWSTR::null(), w!("Splitray")).ok()? };
+        let thread_id = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        if thread_id != 0 && thread_id == unsafe { GetCurrentThreadId() } {
+            return Some(hwnd);
+        }
+        previous = Some(hwnd);
+    }
+}
+
+fn suppress_startup_show(flags: SET_WINDOW_POS_FLAGS) -> SET_WINDOW_POS_FLAGS {
+    if flags.contains(SWP_SHOWWINDOW) {
+        SET_WINDOW_POS_FLAGS((flags.0 & !SWP_SHOWWINDOW.0) | SWP_NOACTIVATE.0)
+    } else {
+        flags
+    }
+}
+
+unsafe extern "system" fn startup_visibility_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGING {
+        // In this message lparam points to the mutable WINDOWPOS supplied by Win32.
+        if let Some(position) = unsafe { (lparam.0 as *mut WINDOWPOS).as_mut() } {
+            position.flags = suppress_startup_show(position.flags);
+        }
+    } else if msg == WM_STYLECHANGING && wparam.0 as i32 == GWL_STYLE.0 {
+        // Winit also writes the requested WS_VISIBLE style after ShowWindow.
+        // Leave unrelated styles and all extended styles unchanged.
+        if let Some(style) = unsafe { (lparam.0 as *mut STYLESTRUCT).as_mut() } {
+            style.styleNew &= !WS_VISIBLE.0;
+        }
+    } else if msg == WM_NCDESTROY {
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(startup_visibility_proc), id) };
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// eframe 0.37 starts the Win32 window hidden but unconditionally shows it
+/// after the first paint. Keep it genuinely out of the taskbar until Open.
+pub fn hold_startup_window_hidden() {
+    if let Some(hwnd) = own_gui_window() {
+        let _ = unsafe {
+            SetWindowSubclass(hwnd, Some(startup_visibility_proc), STARTUP_VISIBILITY_SUBCLASS, 0)
+        };
+    }
+}
+
+/// Bring the main window to the front after a tray or second-launch request.
 pub fn force_show_window() {
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(None, w!("Splitray")) {
+    if let Some(hwnd) = own_gui_window() {
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(startup_visibility_proc), STARTUP_VISIBILITY_SUBCLASS);
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
             let _ = SetForegroundWindow(hwnd);
         }
@@ -469,6 +532,16 @@ impl Drop for VpnProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_guard_filters_only_window_show_and_activation() {
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE};
+        assert_eq!(suppress_startup_show(SWP_NOMOVE | SWP_NOSIZE), SWP_NOMOVE | SWP_NOSIZE);
+        assert_eq!(
+            suppress_startup_show(SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE),
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+        );
+    }
 
     #[test]
     fn task_xml_has_no_trigger() {

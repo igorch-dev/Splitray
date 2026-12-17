@@ -32,6 +32,10 @@ jobs:
       - name: Build GUI
         run: cargo build --locked --release --manifest-path gui/Cargo.toml
 
+      - name: Test Windows tray startup
+        shell: pwsh
+        run: ./scripts/Test-StartupTray.ps1 -SplitrayExe gui/target/release/splitray.exe
+
       - name: Download Xray-core
         shell: pwsh
         env:
@@ -42,6 +46,9 @@ jobs:
           $asset = $release.assets | Where-Object { $_.name -eq "Xray-windows-64.zip" } | Select-Object -First 1
           if (-not $asset) { throw "Xray-windows-64.zip not found in the latest Xray-core release" }
           Invoke-WebRequest -Headers @{ "User-Agent" = "Splitray" } -Uri $asset.browser_download_url -OutFile xray.zip
+          $digest = [string]$asset.digest
+          if ($digest -notmatch '^sha256:[a-f0-9]{64}$') { throw "Missing Xray-core digest" }
+          if ((Get-FileHash -Algorithm SHA256 xray.zip).Hash -ne $digest.Substring(7)) { throw "Xray-core checksum mismatch" }
           Expand-Archive -Path xray.zip -DestinationPath xray -Force
 
       - name: Package app files
@@ -77,6 +84,12 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "installer\splitray.iss"
           $setup = Get-ChildItem "dist\Splitray-*-setup.exe" | Select-Object -First 1
           if (-not $setup) { throw "Installer was not produced" }
+
+      - name: Test installer on Windows
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "dist\Splitray-*-setup.exe" | Select-Object -First 1
+          ./installer/smoke.ps1 -SetupPath $setup.FullName
 
       - name: Upload portable
         uses: actions/upload-artifact@v4
