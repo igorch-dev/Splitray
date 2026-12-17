@@ -27,6 +27,8 @@ UninstallDisplayIcon={app}\splitray.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; Use the Windows UI language and proceed directly to the interactive wizard.
+ShowLanguageDialog=no
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
